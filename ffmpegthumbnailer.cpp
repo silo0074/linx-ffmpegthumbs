@@ -13,6 +13,7 @@
 
 #include <KPluginFactory>
 #include <QImage>
+#include <QPainter>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -20,14 +21,16 @@ extern "C" {
 #include <libavutil/log.h>
 }
 
-namespace {
+namespace
+{
 struct FFmpegLogHandler {
-    static void handleMessage(void *ptr, int level, const char *fmt, va_list vargs) {
+    static void handleMessage(void *ptr, int level, const char *fmt, va_list vargs)
+    {
         Q_UNUSED(ptr);
 
         const QString message = QString::vasprintf(fmt, vargs);
 
-        switch(level) {
+        switch (level) {
         case AV_LOG_PANIC: // ffmpeg will crash now
             qCCritical(ffmpegthumbs_LOG) << message;
             break;
@@ -50,16 +53,17 @@ struct FFmpegLogHandler {
         }
     }
 
-    FFmpegLogHandler() {
+    FFmpegLogHandler()
+    {
         av_log_set_callback(&FFmpegLogHandler::handleMessage);
     }
 };
-} //namespace
+} // namespace
 
 FFMpegThumbnailer::FFMpegThumbnailer(QObject *parent, const QVariantList &args)
     : KIO::ThumbnailCreator(parent, args)
 {
-    FFMpegThumbnailerSettings* settings = FFMpegThumbnailerSettings::self();
+    FFMpegThumbnailerSettings *settings = FFMpegThumbnailerSettings::self();
     if (settings->filmstrip()) {
         m_Thumbnailer.addFilter(&m_FilmStrip);
     }
@@ -89,48 +93,42 @@ KIO::ThumbnailResult FFMpegThumbnailer::create(const KIO::ThumbnailRequest &requ
     const QString path = request.url().toLocalFile();
     const QString cacheKey = QStringLiteral("%1$%2@%3").arg(path).arg(request.sequenceIndex()).arg(request.targetSize().width());
 
-    QImage* cachedImg = m_thumbCache[cacheKey];
+    QImage *cachedImg = m_thumbCache[cacheKey];
     if (cachedImg) {
         return pass(*cachedImg);
     }
 
     // Try reading thumbnail embedded into video file
     QByteArray ba = path.toLocal8Bit();
-    AVFormatContext* ct = avformat_alloc_context();
-    AVPacket* pic = nullptr;
+    AVFormatContext *ct = avformat_alloc_context();
+    AVPacket *pic = nullptr;
 
     // No matter the seqIdx, we have to know if the video has an embedded cover, even if we then don't return
     // it. We could cache it to avoid repeating this for higher seqIdx values, but this should be fast enough
     // to not be noticeable and caching adds unnecessary complexity.
-    if (ct && !avformat_open_input(&ct,ba.data(), nullptr, nullptr)) {
-
+    if (ct && !avformat_open_input(&ct, ba.data(), nullptr, nullptr)) {
         // Using an priority system based on size or filename (matroska specification) to select the most suitable picture
         int bestPrio = 0;
         for (size_t i = 0; i < ct->nb_streams; ++i) {
             if (ct->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC) {
                 int prio = 0;
-                AVDictionaryEntry* fname = av_dict_get(ct->streams[i]->metadata, "filename", nullptr ,0);
+                AVDictionaryEntry *fname = av_dict_get(ct->streams[i]->metadata, "filename", nullptr, 0);
                 if (fname) {
                     QString filename(QString::fromUtf8(fname->value));
                     QString noextname = filename.section(QLatin1Char('.'), 0);
                     // Prefer landscape and larger
                     if (noextname == QStringLiteral("cover_land")) {
                         prio = std::numeric_limits<int>::max();
-                    }
-                    else if (noextname == QStringLiteral("small_cover_land")) {
-                        prio = std::numeric_limits<int>::max()-1;
-                    }
-                    else if (noextname == QStringLiteral("cover")) {
-                        prio = std::numeric_limits<int>::max()-2;
-                    }
-                    else if (noextname == QStringLiteral("small_cover")) {
-                        prio = std::numeric_limits<int>::max()-3;
-                    }
-                    else {
+                    } else if (noextname == QStringLiteral("small_cover_land")) {
+                        prio = std::numeric_limits<int>::max() - 1;
+                    } else if (noextname == QStringLiteral("cover")) {
+                        prio = std::numeric_limits<int>::max() - 2;
+                    } else if (noextname == QStringLiteral("small_cover")) {
+                        prio = std::numeric_limits<int>::max() - 3;
+                    } else {
                         prio = ct->streams[i]->attached_pic.size;
                     }
-                }
-                else {
+                } else {
                     prio = ct->streams[i]->attached_pic.size;
                 }
                 if (prio > bestPrio) {
@@ -170,9 +168,9 @@ KIO::ThumbnailResult FFMpegThumbnailer::create(const KIO::ThumbnailRequest &requ
 
     m_Thumbnailer.setThumbnailSize(request.targetSize().width());
     m_Thumbnailer.setSeekPercentage(seekPercentages[seqIdx]);
-    //Smart frame selection is very slow compared to the fixed detection
-    //TODO: Use smart detection if the image is single colored.
-    //m_Thumbnailer.setSmartFrameSelection(true);
+    // Smart frame selection is very slow compared to the fixed detection
+    // TODO: Use smart detection if the image is single colored.
+    // m_Thumbnailer.setSmartFrameSelection(true);
     QImage img;
     m_Thumbnailer.generateThumbnail(path, img);
 
@@ -181,6 +179,40 @@ KIO::ThumbnailResult FFMpegThumbnailer::create(const KIO::ThumbnailRequest &requ
         if (static_cast<int>(request.sequenceIndex()) != 0) {
             const int cacheCost = static_cast<int>((img.sizeInBytes() + 1023) / 1024);
             m_thumbCache.insert(cacheKey, new QImage(img), cacheCost);
+        }
+
+        float seqIndex = request.sequenceIndex();
+
+        // Only draw the progress line for sequence frames (skip initial static frame 0)
+        if (seqIndex > 0.0f && !img.isNull()) {
+            // Ensure image is in a format painter can draw on
+            if (img.format() != QImage::Format_ARGB32 && img.format() != QImage::Format_RGB32) {
+                img = img.convertToFormat(QImage::Format_ARGB32);
+            }
+
+            // Get the percentages array (e.g. 20, 35, 50, 65, 80)
+            // Or calculate percentage based on sequenceIndex
+            const QList<int> percentages = FFMpegThumbnailerSettings::sequenceSeekPercentages(); // loaded from config
+            int index = static_cast<int>(seqIndex) - 1;
+
+            float percentage = 0.0f;
+            if (index >= 0 && index < percentages.size()) {
+                percentage = percentages.at(index) / 100.0f;
+            } else {
+                // Fallback: estimate if percentage list bound isn't matched directly
+                percentage = std::min(1.0f, seqIndex / 5.0f);
+            }
+
+            QPainter painter(&img);
+            painter.setRenderHint(QPainter::Antialiasing, false);
+
+            int lineHeight = std::max(3, img.height() / 40); // 3px minimum line height
+            int lineWidth = static_cast<int>(img.width() * percentage);
+            int yPos = img.height() - lineHeight;
+
+            // Draw solid red progress line at the bottom
+            painter.fillRect(0, yPos, lineWidth, lineHeight, QColor(255, 0, 0, 255));
+            painter.end();
         }
 
         return pass(img, wraparoundPoint);
